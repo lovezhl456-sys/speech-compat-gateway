@@ -11,13 +11,15 @@ import socket
 import struct
 from threading import Event, Thread
 
-import concurrency as wire
+from support import wire
+from support.loopback import ROOT
+from support.model import OpenAiFixture
 
 
 VOICE = struct.pack("<h", 1200) * 160
 
 
-class AsrEndFixture(wire.OpenAiFixture):
+class AsrEndFixture(OpenAiFixture):
     def recognize_model(self):
         self.read_event("session.update")
         self.commits = Queue()
@@ -155,8 +157,8 @@ def failed_drain(peer, model, failure):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--compat-jar", type=Path, default=wire.ROOT / "target/speech-compat-gateway-0.1.0-SNAPSHOT.jar")
-    parser.add_argument("--output-dir", type=Path, default=wire.ROOT / ".local/test-asr-end")
+    parser.add_argument("--compat-jar", type=Path, default=ROOT / "target/speech-compat-gateway-0.1.0-SNAPSHOT.jar")
+    parser.add_argument("--output-dir", type=Path, default=ROOT / ".local/test-asr-end")
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
     cases = (

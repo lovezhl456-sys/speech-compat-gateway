@@ -16,13 +16,21 @@ FreeSWITCH 将所有分机桥接到同一个语音中控 SIP/UDP 5070。语音�
 
 ## 启停
 
-1. 运行 `./scripts/build.sh -o package`。脚本使用同一工作区已有 Java 17、Maven 和依赖缓存。可用 `MAVEN_REPO_LOCAL` 指定其他缓存。
-2. 首次配置把 MjSIP 项目的 `.local/openai-live.env` 完整复制到本项目的 `.local/openai-live.env`，副本权限设为 `0600`。新服务读取副本中的 `OPENAI_API_KEY` 与 `OPENAI_LIVE_HTTP_PROXY`。轮换密钥时分别更新副本和原文件，并重启对应服务。
+1. 安装 JDK 17 或更高版本、Maven 3.9 和 Python 3。首次运行 `./scripts/build.sh package` 下载项目依赖。已有完整缓存时可用 `./scripts/build.sh -o package`。可用 `MAVEN_REPO_LOCAL` 指定缓存目录。
+2. 需要运行真实服务时，先执行 `mkdir -p .local`。首次配置把 MjSIP 项目的 `.local/openai-live.env` 完整复制到本项目的 `.local/openai-live.env`，副本权限设为 `0600`。新服务读取副本中的 `OPENAI_API_KEY` 与 `OPENAI_LIVE_HTTP_PROXY`。轮换密钥时分别更新副本和原文件，并重启对应服务。
 3. 运行 `./scripts/start.sh` 启动语音网关。首次启动会生成本项目的 `.local/compat.env`，供语音中控和语音网关完成协议鉴权。字段见 [配置模板](config/compat.env.example)。
-4. 在 [拨测项目](../mjsip-call-test/) 运行 `./start.command` 启动语音中控和拨测服务。首次部署探针代理时使用拨测项目的 `install-navigation.py`。浏览器继续使用 8080 入口。
+4. 在 [拨测项目](https://github.com/lovezhl456-sys/mjsip-call-test) 运行 `./start.command` 启动语音中控和拨测服务。首次部署探针代理时使用拨测项目的 `install-navigation.py`。浏览器继续使用 8080 入口。
 5. 在各自终端按 Ctrl+C 可分别停止拨测服务和语音网关。
 
+## 单仓构建与联调约定
+
+[工具链入口](scripts/toolchain.sh) 支持 `JAVA_HOME`、`MAVEN_HOME` 和系统 PATH。已有工作区未显式指定 Java 和 Maven 时，仍可使用媒体网关的工具链脚本及依赖缓存。可通过 `MJSIP_GATEWAY_DIR` 选择媒体仓库，或通过 `SPEECH_TOOLCHAIN` 指向受信任的本机工具链脚本。单仓构建无需媒体仓库、语音账号或 FreeSWITCH。
+
+[兼容配置命令](scripts/route_config.py) 与启动脚本分离。拨测端可执行 `python3 scripts/route_config.py --prepare`，首次创建权限为 0600 的 `.local/compat.env`，再次运行保留原值并检查必填项。标准输出只含协议版本 `version=1` 和客户端合成超时 `clientTtsTimeoutMs`。默认值为 32000 毫秒，计算时在服务端总期限上加 2000 毫秒，最少 12000 毫秒。配置值留在本机文件，终端和日志不应输出密钥。
+
 ## 架构与数据流
+
+[Gateway](src/main/java/com/remond/speechcompat/Gateway.java) 负责握手、限流、会话注册和资源池。[SpeechCall](src/main/java/com/remond/speechcompat/SpeechCall.java) 负责单通话的写队列、截止时间、异常和释放。转写尾句与终态由 [AsrCall](src/main/java/com/remond/speechcompat/AsrCall.java) 处理，合成关联、取消与复用由 [TtsCall](src/main/java/com/remond/speechcompat/TtsCall.java) 处理。新增协议行为时先确认归属，保留两路独立容量和原有终态顺序。
 
 ```mermaid
 flowchart LR
@@ -70,7 +78,16 @@ sequenceDiagram
 
 ## 验收入口
 
-[查看本轮验收结果与录音](ACCEPTANCE.md)。
+仓库根目录下的以下命令使用临时端口和本地模拟上游，不发起真实模型请求。先完成 JAR 构建。独立测试共用 [协议客户端和模拟服务](tests/support/)，不从其他测试文件导入实现。
+
+```sh
+python3 -m unittest discover -s tests -v
+python3 tests/asr_end.py
+python3 tests/concurrency.py
+python3 tests/tts_timeouts.py --compat-jar target/speech-compat-gateway-0.1.0-SNAPSHOT.jar --output-dir .local/test-tts
+```
+
+完整通话联调还需要媒体 JAR、`MJSIP_GATEWAY_DIR/tests/media` 下的通话夹具，以及拨测项目的 `dial/routes.py` 与 `dial/echo.py`。默认查找同级 `mjsip-media-gateway` 和 `mjsip-call-test`，可分别设置 `MJSIP_GATEWAY_DIR` 和 `MJSIP_CALL_TEST_DIR`。仅运行帮助或上面的本地测试时无需准备这些组件。此前版本的实际联调范围见[历史验收记录](ACCEPTANCE.md)。
 
 - `tests/media.py --ephemeral` 用实际 SDK 和 SIP/RTP 直连测试本机 OpenAI 夹具。
 - `python3 tests/asr_end.py` 用本地 WebSocket 夹具验证停止上传后提交尾句、等待已上传音频的稳态结果、发送成功终态以及错误时回收连接。

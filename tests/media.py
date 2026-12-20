@@ -2,9 +2,8 @@
 """Real SDK/SIP/RTP regression against local OpenAI protocol fixtures."""
 
 import argparse
-import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from http.server import ThreadingHTTPServer
 import json
 import os
@@ -14,192 +13,40 @@ import shutil
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
-import re
 import math
 import socket
-import struct
-import runpy
+import signal
+import sys
 from threading import Thread
 import time
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
-ROOT = Path(__file__).resolve().parents[1]
-MEDIA = ROOT.parent / "mjsip-media-gateway"
-SITE = ROOT.parent / "mjsip-call-test"
-import sys
-sys.path[:0] = [str(MEDIA / "tests/media"), str(SITE)]
-
-from live_client_fixture import LiveClientFixture
-from phone import Phone, sessions, wait_until
-from provider_fixture import tone_frame
-from streaming_fixture import count, COUNTS
-
-route_tools = runpy.run_path(str(SITE / "compat-routes.py"))
-settings = runpy.run_path(str(ROOT / "scripts/start.py"))
-echo = runpy.run_path(str(SITE / "business-echo.py"))
-KEY = "fixture-openai-key"
-LONG_TTS_TAIL = 2450
+from support.loopback import COUNTS, ROOT, health, no_active, start_jar, stop, wait_until
+from support.media_runtime import MEDIA, SITE, load_module, media_model, phone_backend
+from support.model import KEY, LONG_TTS_TAIL
 
 
-class OpenAiFixture(LiveClientFixture):
-    def do_GET(self):
-        if self.path == "/test/status":
-            return self.body(dict(COUNTS))
-        if self.path == "/v1/realtime?intent=transcription":
-            assert self.headers.get("Authorization") == "Bearer " + KEY
-            return self.upgrade(self.recognize_model, "model_asr_active")
-        if self.path == "/v1/realtime?model=gpt-realtime-2.1-mini":
-            assert self.headers.get("Authorization") == "Bearer " + KEY
-            return self.upgrade(self.synthesize_model, "model_tts_active")
-        return super().do_GET()
-
-    def read_event(self, kind=None):
-        opcode, data = self.frame()
-        event = json.loads(data)
-        assert opcode == 1
-        if kind:
-            assert event["type"] == kind, event["type"]
-        return event
-
-    def recognize_model(self):
-        audio = self.read_event("session.update")["session"]["audio"]["input"]
-        assert audio["format"] == {"type": "audio/pcm", "rate": 24000}
-        assert audio["transcription"]["model"] == "gpt-live-transcribe" and audio["turn_detection"] is None
-        connection = count("model_asr_started")
-        if getattr(self.server, "reject_next_asr", False):
-            self.server.reject_next_asr = False
-            self.event({"type": "error", "error": {"code": "fixture_rejected"}})
-            return
-        self.event({"type": "session.updated"})
-        recorded = bytearray()
-        index = 0
-        while True:
-            event = self.read_event()
-            if event["type"] == "input_audio_buffer.append":
-                if getattr(self.server, "break_next_asr", False):
-                    self.server.break_next_asr = False
-                    self.connection.shutdown(socket.SHUT_RDWR)
-                    return
-                recorded.extend(base64.b64decode(event["audio"], validate=True))
-            elif event["type"] == "input_audio_buffer.clear":
-                recorded.clear()
-            else:
-                assert event["type"] == "input_audio_buffer.commit"
-                assert len(recorded) >= 4800 and len(recorded) % 960 == 0, len(recorded)
-                samples = tuple(value for (value,) in struct.iter_unpack("<h", recorded[:960]))
-                recorded.clear()
-                index += 1
-                count("model_commits")
-                item = f"item-{connection}-{index}"
-                self.event({"type": "input_audio_buffer.committed", "item_id": item})
-                self.event({"type": "conversation.item.input_audio_transcription.delta",
-                            "item_id": item, "delta": "九零"})
-                result = {"type": "conversation.item.input_audio_transcription.completed",
-                          "item_id": item, "transcript": f"九零七零四二。测试频率{650 + (connection % 8) * 150}。"}
-                if getattr(self.server, "individual", False):
-                    crossings = sum((a < 0) != (b < 0) for a, b in zip(samples, samples[1:]))
-                    source = round(crossings * 25 / 100)
-                    result["transcript"] = f"频率{650 + (source - 5) * 150}。"
-                elif getattr(self.server, "order_recognition", False):
-                    result["transcript"] = "九零七零四二"
-                elif getattr(self.server, "single_response", False):
-                    result["transcript"] = f"频率{650 + (connection % 8) * 150}。"
-                self.event(result)
-                self.event({"type": "input_audio_buffer.committed", "item_id": item})
-                self.event(result)
-
-    def synthesize_model(self):
-        self.connection.settimeout(45)
-        connection = count("model_tts_connections")
-        session = self.read_event("session.update")["session"]
-        assert session["output_modalities"] == ["audio"]
-        assert session["audio"]["output"]["format"] == {"type": "audio/pcm", "rate": 24000}
-        self.event({"type": "session.updated"})
-        previous = None
-        task = 0
-        while True:
-            command = self.read_event()
-            if command["type"] == "response.cancel":
-                count("model_cancels")
-                return
-            assert command["type"] == "response.create", command["type"]
-            task += 1
-            result = {"id": f"response-{connection}-{task}", "metadata": command["response"].get("metadata", {})}
-            if not self.render_tts(command, result, previous):
-                return
-            previous = result
-
-    def render_tts(self, command, result, previous):
-        response = command["response"]
-        assert response["output_modalities"] == ["audio"] and response["conversation"] == "none"
-        assert response["input"] == []
-        text = response["instructions"].split("\n\n", 1)[-1]
-        if getattr(self.server, "fail_next_tts", False):
-            self.server.fail_next_tts = False
-            self.event({"type": "error", "error": {"code": "rate_limit_exceeded"}})
-            count("model_rejected")
-            return False
-        match = re.search(r"([0-9]{3,4})[。]?$", text)
-        frequency = int(match[1]) if match else (1400 if "查到了" in text else 500)
-        self.event({"type": "response.created", "response": result})
-        if previous is not None:
-            # Deliver old events while a new request owns the same connection.
-            self.event({"type": "response.created", "response": previous})
-            self.event({"type": "response.output_audio.delta", "response_id": previous["id"],
-                        "delta": base64.b64encode(tone_frame(2100)).decode()})
-            self.event({"type": "response.done", "response": {**previous, "status": "completed"}})
-        if getattr(self.server, "cancel_next_tts", False):
-            self.server.cancel_next_tts = False
-            self.event({"type": "response.output_audio.delta", "response_id": result["id"],
-                        "delta": base64.b64encode(tone_frame(frequency) * 12).decode()})
-            cancelled = self.read_event("response.cancel")
-            assert cancelled.get("response_id") == result["id"]
-            count("model_cancels")
-            return False
-        if getattr(self.server, "extend_next_tts", False):
-            self.server.extend_next_tts = False
-            for frame in range(125):
-                marker = LONG_TTS_TAIL if frame == 124 else 1650
-                pcm = tone_frame(frequency if frame < 115 else marker)
-                self.event({"type": "response.output_audio.delta", "response_id": result["id"],
-                            "delta": base64.b64encode(pcm).decode()})
-                time.sleep(0.1)
-            self.event({"type": "response.done", "response": {**result, "status": "completed"}})
-            count("model_tts_finished")
-            return True
-        frames = 30
-        pcm = tone_frame(frequency) * frames
-        for offset in range(0, len(pcm), 2999):
-            self.event({"type": "response.output_audio.delta", "response_id": result["id"],
-                        "delta": base64.b64encode(pcm[offset:offset + 2999]).decode()})
-        self.event({"type": "response.done", "response": {**result, "status": "completed"}})
-        count("model_tts_finished")
-        return True
+@contextmanager
+def connect(phone_backend, switch_port, routes, route, codec="PCMU", dtmf=False):
+    target = switch_port or routes[route][1]
+    with phone_backend.Phone(("127.0.0.1", target), route, codec, dtmf=dtmf) as call:
+        if switch_port:
+            # SIP 应答先于桥接媒体就绪。先让 RTP 时钟发送一段静音，避免首句在桥接时丢失。
+            call.pending.extend((call.payload_type, call.silence, 0) for _ in range(20))
+            wait_until(lambda: not call.pending, "bridge RTP sender stalled", 2)
+        yield call
 
 
-def health(port):
-    with urlopen(f"http://127.0.0.1:{port}/healthz", timeout=2) as response:
-        return json.load(response)
-
-
-def no_active(port):
-    value = health(port)
-    return (value["asrActive"] == value["ttsActive"] == 0
-            and COUNTS["model_asr_active"] == COUNTS["live_active"] == 0
-            and COUNTS["model_tts_active"] == value.get("ttsUpstreamIdle", 0))
-
-
-def test_suite(switch_port, fixture, by_route, port, faults_only=False):
+def test_suite(phone, switch_port, fixture, by_route, port, faults_only=False):
     def drained():
         return no_active(port)
 
     def dial(route, codec="PCMU", dtmf=False):
-        target = switch_port or by_route[route][1]
-        return Phone(("127.0.0.1", target), route, codec, dtmf=dtmf)
+        return connect(phone, switch_port, by_route, route, codec, dtmf)
 
-    def heard(phone, duration, frequency=None):
-        tones = phone.hear(duration, frequency, 4 if frequency else None)
+    def heard(call, duration, frequency=None):
+        tones = call.hear(duration, frequency, 4 if frequency else None)
         assert tones and (frequency is None or any(abs(tone - frequency) <= 100 for tone in tones)), tones
 
     token_calls = health(port)["events"].get("token_issued", 0)
@@ -214,7 +61,7 @@ def test_suite(switch_port, fixture, by_route, port, faults_only=False):
 
     if not switch_port:
         fixture.reject_next_asr = True
-        with Phone(("127.0.0.1", by_route["9910"][1]), "9910", answer_status=503):
+        with phone.Phone(("127.0.0.1", by_route["9910"][1]), "9910", answer_status=503):
             pass
         wait_until(drained, "rejected ASR was not reclaimed", 4)
         print("9910 initial ASR rejection maps to SIP 503", flush=True)
@@ -246,10 +93,11 @@ def test_suite(switch_port, fixture, by_route, port, faults_only=False):
         assert COUNTS["model_commits"] == before + 2, (codec, before, COUNTS["model_commits"])
         print(f"9910 {codec}: silence, ordered duplicate suppression and two responses", flush=True)
 
+    rejected = COUNTS["model_rejected"]
     fixture.fail_next_tts = True
     with dial("9910") as call:
         call.speak()
-        wait_until(lambda: COUNTS["model_rejected"] > 0, "missing model rejection", 4)
+        wait_until(lambda: COUNTS["model_rejected"] > rejected, "missing model rejection", 4)
         time.sleep(0.8)
         call.speak()
         heard(call, 3)
@@ -318,7 +166,7 @@ def test_suite(switch_port, fixture, by_route, port, faults_only=False):
     }}), flush=True)
     wait_until(drained, "concurrent resources remained open", 5)
     for _, _, http, _ in by_route.values():
-        assert not sessions(f"http://127.0.0.1:{http}")
+        assert not phone.sessions(f"http://127.0.0.1:{http}")
     print("24 calls / peak requested 8, resources drained", flush=True)
     print(json.dumps(health(port), sort_keys=True), flush=True)
 
@@ -359,7 +207,7 @@ def start_switch(stack, routes, ports, run):
                                 "-run", str(lab / "run"), "-db", str(lab / "db"),
                                 "-storage", str(lab / "storage"), "-mod", str(module_dir)],
                                stdin=subprocess.PIPE, stdout=console, stderr=subprocess.STDOUT)
-    stack.callback(route_tools["stop"], process)
+    stack.callback(stop, process)
     def ready():
         try:
             status = subprocess.run(["fs_cli", "-H", "127.0.0.1", "-P", str(event), "-p", password,
@@ -371,13 +219,12 @@ def start_switch(stack, routes, ports, run):
     return browser
 
 
-def test_long_tts(switch_port, fixture, routes, compat_port):
+def test_long_tts(phone, switch_port, fixture, routes, compat_port):
     fixture.single_response = True
     for extension in ("9910", "9913"):
         completed = health(compat_port)["events"].get("tts_completed", 0)
         fixture.extend_next_tts = True
-        target = switch_port or routes[extension][1]
-        with Phone(("127.0.0.1", target), extension) as call:
+        with connect(phone, switch_port, routes, extension) as call:
             call.speak()
             tones = call.hear(19, frequency=LONG_TTS_TAIL, frames=1)
             tail = sum(abs(tone - 1650) <= 100 for tone in tones)
@@ -386,7 +233,7 @@ def test_long_tts(switch_port, fixture, routes, compat_port):
             wait_until(lambda: health(compat_port)["events"].get("tts_completed", 0) == completed + 1,
                        "long task did not complete normally", 3)
         wait_until(lambda: no_active(compat_port), "long call left active resources", 5)
-        assert not sessions(f"http://127.0.0.1:{routes[extension][2]}")
+        assert not phone.sessions(f"http://127.0.0.1:{routes[extension][2]}")
         print(f"{extension} long TTS: {len(tones)} voiced RTP frames observed through final tone, normal completion",
               flush=True)
 
@@ -402,7 +249,12 @@ def main():
     parser.add_argument("--media-jar", type=Path, default=MEDIA / "target/mjsip-media-gateway-0.1.0-SNAPSHOT.jar")
     parser.add_argument("--output-dir", type=Path, help="save logs separately from the default test run")
     args = parser.parse_args()
-    routes = route_tools["ROUTES"]
+    phone = phone_backend()
+    model = media_model()
+    route_tools = load_module(SITE / "dial/routes.py")
+    echo = load_module(SITE / "dial/echo.py")
+    settings = load_module(ROOT / "scripts/route_config.py")
+    routes = route_tools.ROUTES
     compat_port = 18120
     switch_ports = None
     if args.ephemeral:
@@ -418,25 +270,23 @@ def main():
                       for index, (route, (mode, _, _, _)) in enumerate(routes.items())}
             if args.through_switch:
                 switch_ports = (reserve(socket.SOCK_DGRAM), reserve(socket.SOCK_DGRAM), reserve(socket.SOCK_STREAM))
-    prep = route_tools["check_ports"]
-    prep([compat_port] + [port for _, _, port, _ in routes.values()],
+    route_tools.check_ports([compat_port] + [port for _, _, port, _ in routes.values()],
          [port for _, sip, _, rtp in routes.values() for port in (sip, *range(rtp, rtp + 40))])
-    local = {name: value.replace(":18120", f":{compat_port}") for name, value in settings["local_settings"]().items()}
+    local = {name: value.replace(":18120", f":{compat_port}") for name, value in settings.local_settings().items()}
     run = args.output_dir or ROOT / ".local" / (
         "test-browser" if args.serve else "test-bridge" if args.through_switch else "test-direct"
     )
     run.mkdir(parents=True, exist_ok=True)
     with ExitStack() as stack:
-        fixture = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), OpenAiFixture))
+        fixture = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), model))
         Thread(target=fixture.serve_forever, daemon=True).start()
         stack.callback(fixture.shutdown)
         reply_log = stack.enter_context((run / "reply.log").open("w"))
-        server = stack.enter_context(echo["EchoServer"](reply_log))
+        server = stack.enter_context(echo.EchoServer(reply_log))
         Thread(target=server.serve_forever, daemon=True).start()
         stack.callback(server.shutdown)
-        child = route_tools["child"]
         base = {**os.environ, **local, "OPENAI_LIVE_HTTP_PROXY": "", "SPEECH_API_KEY": ""}
-        child(stack, ["java", "-jar", str(args.compat_jar.resolve())],
+        start_jar(stack, args.compat_jar,
               {**base, "OPENAI_API_KEY": KEY, "COMPAT_PORT": str(compat_port),
                "COMPAT_REALTIME_URL": f"ws://127.0.0.1:{fixture.server_port}/v1/realtime"},
               run / "compat.log", compat_port)
@@ -451,20 +301,22 @@ def main():
                    "SPEECH_REPLY_RPC_BASE": f"http://127.0.0.1:{server.server_port}",
                    "SPEECH_REPLY_RPC_TOKEN": ""}
             if route == "9913":
-                env["ALIYUN_NLS_SYNTHESIS_TIMEOUT_MS"] = str(settings["client_tts_timeout_ms"]())
-            child(stack, ["java", "-jar", str(args.media_jar.resolve())], env, run / (route + ".log"), http)
+                env["ALIYUN_NLS_SYNTHESIS_TIMEOUT_MS"] = str(settings.client_tts_timeout_ms())
+            start_jar(stack, args.media_jar, env, run / (route + ".log"), http)
         print(f"fixture routes ready; logs {run}", flush=True)
         if args.serve:
             fixture.order_recognition = True
-            for signum in (route_tools["signal"].SIGTERM, route_tools["signal"].SIGINT):
-                route_tools["signal"].signal(signum, route_tools["command_exit"])
+            def finish(_signum, _frame):
+                raise SystemExit(0)
+            for signum in (signal.SIGTERM, signal.SIGINT):
+                signal.signal(signum, finish)
             while True:
                 time.sleep(1)
         else:
             switch_port = start_switch(stack, routes, switch_ports, run) if switch_ports else (15060 if args.through_switch else None)
-            test_suite(switch_port, fixture, routes, compat_port, args.faults_only)
+            test_suite(phone, switch_port, fixture, routes, compat_port, args.faults_only)
             if args.long_tts:
-                test_long_tts(switch_port, fixture, routes, compat_port)
+                test_long_tts(phone, switch_port, fixture, routes, compat_port)
 
 
 if __name__ == "__main__":

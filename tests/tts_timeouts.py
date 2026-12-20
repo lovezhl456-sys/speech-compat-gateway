@@ -10,15 +10,15 @@ import struct
 import threading
 import time
 
-import concurrency as c
-from media import count, tone_frame
+from support import wire
+from support.loopback import COUNTS, count, tone_frame
 
 
 def downsample(pcm):
     return b"".join(struct.pack("<h", int(sum(samples) / 3)) for samples in struct.iter_unpack("<hhh", pcm))
 
 
-class TimeoutFixture(c.Fixture):
+class TimeoutFixture(wire.Fixture):
     def do_GET(self):
         if self.server.upgrade_delay:
             time.sleep(self.server.upgrade_delay)
@@ -72,9 +72,9 @@ class TimeoutFixture(c.Fixture):
 
 
 def run_task(port, probe, expected_name, counter, bounds):
-    before = c.health(port)["events"].get(counter, 0)
+    before = wire.health(port)["events"].get(counter, 0)
     with ExitStack() as stack:
-        peer = c.Peer(port, c.tts_path())
+        peer = wire.Peer(port, wire.tts_path())
         stack.callback(peer.close)
         start = time.monotonic()
         peer.start_tts(probe)
@@ -97,19 +97,19 @@ def run_task(port, probe, expected_name, counter, bounds):
                 # Any second terminal event or late audio frame would fail this assertion.
                 assert peer.close_code() == 1000
                 break
-    c.wait_until(lambda: c.no_active(port), f"{probe} did not release its TTS slot", 6)
-    assert c.health(port)["events"][counter] == before + 1
+    wire.wait_until(lambda: wire.no_active(port), f"{probe} did not release its TTS slot", 6)
+    assert wire.health(port)["events"][counter] == before + 1
     return bytes(audio)
 
 
 def test_long_synthesis(port):
     success = "SynthesisCompleted"
     short = run_task(port, "800。", success, "tts_completed", (0, 2))
-    assert short == c.expected_pcm(800)
+    assert short == wire.expected_pcm(800)
     expected = downsample(tone_frame(800) * 124 + tone_frame(1600))
     received = run_task(port, "long", success, "tts_completed", (12.3, 17))
     assert received == expected
-    assert run_task(port, "1100。", success, "tts_completed", (0, 2)) == c.expected_pcm(1100)
+    assert run_task(port, "1100。", success, "tts_completed", (0, 2)) == wire.expected_pcm(1100)
 
 
 def test_expiry(port, server):
@@ -124,14 +124,14 @@ def test_expiry(port, server):
     received = run_task(port, "total", failed, "tts_total_timeout", (2.25, 3.2))
     assert len(received) >= 20 * 320 and received == downsample(tone_frame(800)) * (len(received) // 320)
     with ExitStack() as stack:
-        before = c.COUNTS["model_cancels"]
-        peer = c.Peer(port, c.tts_path())
+        before = COUNTS["model_cancels"]
+        peer = wire.Peer(port, wire.tts_path())
         stack.callback(peer.close)
         peer.start_tts("cancel")
         assert peer.recv() == (2, downsample(tone_frame(800)))
-    c.wait_until(lambda: c.no_active(port) and c.COUNTS["model_cancels"] == before + 1,
+    wire.wait_until(lambda: wire.no_active(port) and COUNTS["model_cancels"] == before + 1,
                  "disconnect did not cancel TTS or release its slot", 5)
-    assert run_task(port, "1100。", "SynthesisCompleted", "tts_completed", (0, 2)) == c.expected_pcm(1100)
+    assert run_task(port, "1100。", "SynthesisCompleted", "tts_completed", (0, 2)) == wire.expected_pcm(1100)
 
 
 def main():
@@ -145,40 +145,40 @@ def main():
     short = {"COMPAT_TTS_READY_TIMEOUT_MS": "600", "COMPAT_TTS_FIRST_AUDIO_TIMEOUT_MS": "750",
              "COMPAT_TTS_AUDIO_IDLE_TIMEOUT_MS": "650", "COMPAT_TTS_TOTAL_TIMEOUT_MS": "2400"}
     with ExitStack() as stack:
-        fixture = stack.enter_context(c.FixtureServer(("127.0.0.1", 0), TimeoutFixture))
+        fixture = stack.enter_context(wire.FixtureServer(("127.0.0.1", 0), TimeoutFixture))
         fixture.lock = threading.Lock()
         fixture.upgrade_delay = 0
         fixture.stall_ready = False
         threading.Thread(target=fixture.serve_forever, daemon=True).start()
         stack.callback(fixture.shutdown)
         with ExitStack() as gateway:
-            port = c.launch(gateway, args, fixture, 0, "slow-upgrade.log",
+            port = wire.launch(gateway, args, fixture, 0, "slow-upgrade.log",
                             {**defaults, "COMPAT_TTS_READY_TIMEOUT_MS": "6500"})
             fixture.upgrade_delay = 4.3
             try:
                 audio = run_task(port, "800。", "SynthesisCompleted", "tts_completed", (4, 6.5))
-                assert audio == c.expected_pcm(800)
+                assert audio == wire.expected_pcm(800)
             finally:
                 fixture.upgrade_delay = 0
         with ExitStack() as gateway:
-            port = c.launch(gateway, args, fixture, 0, "progress.log", defaults)
+            port = wire.launch(gateway, args, fixture, 0, "progress.log", defaults)
             test_long_synthesis(port)
         with ExitStack() as gateway:
-            port = c.launch(gateway, args, fixture, 0, "expiry.log", short)
+            port = wire.launch(gateway, args, fixture, 0, "expiry.log", short)
             test_expiry(port, fixture)
         with ExitStack() as gateway:
-            port = c.launch(gateway, args, fixture, 1, "reuse.log", short)
+            port = wire.launch(gateway, args, fixture, 1, "reuse.log", short)
             run_task(port, "800。", "SynthesisCompleted", "tts_completed", (0, 2))
-            assert c.health(port)["ttsUpstreamIdle"] == 1
+            assert wire.health(port)["ttsUpstreamIdle"] == 1
             received = run_task(port, "reuse-idle", "TaskFailed", "tts_audio_idle_timeout", (0.5, 1.5))
             assert received == downsample(tone_frame(800))
-            assert c.health(port)["events"]["tts_reused"] == 1
-            assert c.health(port)["ttsUpstreamIdle"] == 0
+            assert wire.health(port)["events"]["tts_reused"] == 1
+            assert wire.health(port)["ttsUpstreamIdle"] == 0
         with ExitStack() as gateway:
-            port = c.launch(gateway, args, fixture, 0, "backpressure.log",
+            port = wire.launch(gateway, args, fixture, 0, "backpressure.log",
                             {**defaults, "COMPAT_TTS_AUDIO_IDLE_TIMEOUT_MS": "250"})
-            c.test_slow_readers(port, fixture)
-            assert c.health(port)["events"].get("tts_audio_idle_timeout", 0) == 0
+            wire.exercise_slow_readers(port, fixture)
+            assert wire.health(port)["events"].get("tts_audio_idle_timeout", 0) == 0
 
 
 if __name__ == "__main__":

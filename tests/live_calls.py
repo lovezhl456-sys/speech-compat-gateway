@@ -9,17 +9,14 @@ from pathlib import Path
 import socket
 import struct
 import subprocess
-import sys
 from threading import Event, Thread
 from time import monotonic, sleep
 import wave
 from urllib.request import urlopen
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT.parent / "mjsip-media-gateway/tests/media"))
-from phone import Phone
+from support.media_runtime import SITE, phone_backend
 
-SAMPLES = ROOT.parent / "mjsip-call-test/site/samples"
+SAMPLES = SITE / "site/samples"
 FRAME = 160
 INTERVAL = 0.02
 QUIET = 0.28
@@ -67,7 +64,7 @@ class Tap:
         return result
 
 
-class RecordedPhone(Phone):
+class RecordingMixin:
     def connect(self):
         self.rtp = Tap(self.rtp)
         super().connect()
@@ -137,10 +134,10 @@ def order_idle(route, split_gateway):
         return idle_metric in response.read().splitlines()
 
 
-def measure(route, number, directory, first, second=None, digits=None, split_gateway=False):
+def measure(phone_type, route, number, directory, first, second=None, digits=None, split_gateway=False):
     path = directory / f"{route}-{number:02d}.wav"
     result = {"route": route, "round": number, "recording": path.name, "status": "error"}
-    phone = RecordedPhone(("127.0.0.1", 15060), route, dtmf=bool(digits), response_timeout=12)
+    phone = phone_type(("127.0.0.1", 15060), route, dtmf=bool(digits), response_timeout=12)
     try:
         with phone:
             if route in ("9904", "9914"):
@@ -221,6 +218,10 @@ def main():
     parser.add_argument("--digits")
     parser.add_argument("--split-gateway", action="store_true", help="Use the legacy per-extension HTTP ports.")
     args = parser.parse_args()
+
+    class RecordedPhone(RecordingMixin, phone_backend().Phone):
+        pass
+
     args.directory.mkdir(parents=True, exist_ok=True)
     first = audio(args.file or SAMPLES / f"{args.sample}.wav") if not args.digits else []
     second = audio(SAMPLES / "order-3.wav") if args.barge else None
@@ -228,7 +229,7 @@ def main():
 
     def run(job):
         route, number = job
-        result = measure(route, number, args.directory, first, second, args.digits, args.split_gateway)
+        result = measure(RecordedPhone, route, number, args.directory, first, second, args.digits, args.split_gateway)
         print(json.dumps(result, ensure_ascii=False), flush=True)
         return result
 
