@@ -28,6 +28,14 @@ FreeSWITCH 将所有分机桥接到同一个语音中控 SIP/UDP 5070。语音�
 
 [兼容配置命令](scripts/route_config.py) 与启动脚本分离。拨测端可执行 `python3 scripts/route_config.py --prepare`，首次创建权限为 0600 的 `.local/compat.env`，再次运行保留原值并检查必填项。标准输出只含协议版本 `version=1` 和客户端合成超时 `clientTtsTimeoutMs`。默认值为 32000 毫秒，计算时在服务端总期限上加 2000 毫秒，最少 12000 毫秒。配置值留在本机文件，终端和日志不应输出密钥。
 
+### 旧拨测端与升级顺序
+
+首版拨测端用 `runpy.run_path` 加载启动脚本，读取兼容参数和合成超时。网关为它保留必要入口，按脚本自身位置加载配置。新接入请使用上面的配置命令，避免依赖 Python 内部符号。
+
+- 单独升级网关时，首版拨测端的统一入口和 9913 分机都能继续启动。
+- 使用新版拨测端搭配首版网关时，先启动网关生成本机兼容配置。若安装目录已有配置，重启会保留原值。回退到旧版本也沿用同一配置。
+- [自动检查](.github/workflows/verify.yml)先独立构建，再检出[固定首版拨测端](https://github.com/lovezhl456-sys/mjsip-call-test/tree/650d580b99d64d69a6ad65791130e500687cb0aa)验证两种入口。可在仓库根目录运行 `python3 tests/check_dial_compat.py --legacy-client ../legacy-client`，参数指向该版本的检出目录。测试只复制启动代码并生成临时配置，Java 进程由替身接收参数，不接入真实媒体服务。
+
 ## 架构与数据流
 
 [Gateway](src/main/java/com/remond/speechcompat/Gateway.java) 负责握手、限流、会话注册和资源池。[SpeechCall](src/main/java/com/remond/speechcompat/SpeechCall.java) 负责单通话的写队列、截止时间、异常和释放。转写尾句与终态由 [AsrCall](src/main/java/com/remond/speechcompat/AsrCall.java) 处理，合成关联、取消与复用由 [TtsCall](src/main/java/com/remond/speechcompat/TtsCall.java) 处理。新增协议行为时先确认归属，保留两路独立容量和原有终态顺序。

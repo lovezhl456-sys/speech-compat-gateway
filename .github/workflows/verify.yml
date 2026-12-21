@@ -1,0 +1,49 @@
+name: Speech compatibility
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: gateway
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: 先在没有拨测端的目录验证独立构建和启动入口
+        working-directory: gateway
+        run: |
+          ./scripts/build.sh verify
+          python3 -m unittest discover -s tests -v
+      - name: 识别、合成和并发回压使用回环替身
+        working-directory: gateway
+        run: |
+          for suite in asr_end concurrency tts_timeouts; do
+            python3 "tests/$suite.py" --compat-jar target/speech-compat-gateway-0.1.0-SNAPSHOT.jar \
+              --output-dir "$RUNNER_TEMP/$suite"
+          done
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: lovezhl456-sys/mjsip-call-test
+          ref: 650d580b99d64d69a6ad65791130e500687cb0aa
+          path: legacy-client
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: lovezhl456-sys/speech-compat-gateway
+          ref: c0d283034edf4d0e1e10c7f9ab9519d46063a49f
+          path: legacy-gateway
+          persist-credentials: false
+      - name: 首版拨测端的统一和分机启动及网关回退
+        run: python3 gateway/tests/check_dial_compat.py --legacy-client legacy-client --legacy-gateway legacy-gateway

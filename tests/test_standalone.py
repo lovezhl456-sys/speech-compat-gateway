@@ -32,6 +32,25 @@ class Standalone(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("--help", result.stdout)
 
+    def test_legacy_caller_uses_file_relative_config(self):
+        # 从不同工作目录以首版拨测端的方式加载。不能导入调用方的同名模块。
+        (self.root / "route_config.py").write_text("raise RuntimeError('shadowed')\n")
+        result = self.invoke("-c", """
+import runpy, sys
+from pathlib import Path
+original = sys.path[:]
+settings = runpy.run_path("scripts/start.py")
+assert sys.path == original
+assert "route_config" not in sys.modules
+assert not Path(".local").exists()
+for name in ("read_settings", "openai_settings", "local_settings"):
+    assert callable(settings[name]), name
+assert "OPENAI_API_KEY" in settings["OPENAI_NAMES"]
+print(settings["client_tts_timeout_ms"]())
+""", COMPAT_TTS_TOTAL_TIMEOUT_MS="40500")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "42500")
+
     def test_metadata_does_not_disclose_or_replace_credentials(self):
         result = self.invoke("scripts/route_config.py", "--prepare")
         self.assertEqual(result.returncode, 0, result.stderr)
