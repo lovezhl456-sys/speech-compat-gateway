@@ -2,7 +2,9 @@
 
 本机服务在 `127.0.0.1:18120` 兼容项目所用的腾讯 `8k_zh`、阿里 `CreateToken` 和普通语音合成。MjSIP 的现有 Java SDK 照常收发协议。真实转写使用 `gpt-live-transcribe`，合成使用 `gpt-realtime-2.1-mini`。
 
-[编程助手指南](AGENTS.md) · 给 DeepSeek Flash 的起点是离线检查启动契约和本地回环测试。只排查超时无需配置云账号。
+[Agent 文档](docs/agent/README.md) · [项目约定](AGENTS.md) · [可直接使用的提示词](docs/agent/prompts.md)
+
+在编程工具中打开项目根目录，使用 DeepSeek Flash 等模型时，先让助手读取 `AGENTS.md`。单独验证配置兼容、语音连接和超时，区分本地替身与真实拨测。
 
 ## 拨测入口
 
